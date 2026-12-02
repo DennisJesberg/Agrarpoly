@@ -1,0 +1,573 @@
+const $ = id => document.getElementById(id);
+const socket = io();
+
+let code = "";
+let role = "";
+let currentPlayerName = "";
+let latestRoom = null;
+
+function show(id) {
+  ["home", "master", "join"].forEach(name => $(name).classList.toggle("hidden", name !== id));
+}
+function setMessage(id, text) { $(id).textContent = text || ""; }
+function normalizeCode(value) { return String(value || "").trim().toUpperCase(); }
+
+function renderPlayers(players, list, isMaster = false) {
+  list.innerHTML = "";
+  players.forEach((player, index) => {
+    const li = document.createElement("li");
+    li.className = "player-row";
+    const status = document.createElement("i");
+    status.className = `status-dot ${player.connected ? "online" : "offline"}`;
+    const avatar = document.createElement("span");
+    avatar.className = "player-avatar";
+    avatar.textContent = "♟";
+    const name = document.createElement("span");
+    name.className = "player-name";
+    name.textContent = player.name;
+    const state = document.createElement("span");
+    state.className = `player-state ${player.connected ? "online-text" : "offline-text"}`;
+    state.textContent = player.connected ? "Online" : "Offline";
+    li.append(status, avatar, name, state);
+    if (isMaster) {
+      const remove = document.createElement("button");
+      remove.className = "remove";
+      remove.type = "button";
+      remove.textContent = "Entfernen";
+      remove.addEventListener("click", () => {
+        if (!confirm(`${player.name} wirklich aus der Lobby entfernen?`)) return;
+        socket.emit("host:remove-player", { code, playerId: player.id }, result => {
+          if (result?.error) alert(result.error);
+        });
+      });
+      li.append(remove);
+    }
+    list.append(li);
+  });
+}
+
+
+function renderRanking(players) {
+  const body = $("rankingBody");
+  body.innerHTML = "";
+  if (!players.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 3;
+    cell.className = "ranking-empty";
+    cell.textContent = "Noch keine Spieler im Raum";
+    row.append(cell);
+    body.append(row);
+    return;
+  }
+  players.forEach((player, index) => {
+    const row = document.createElement("tr");
+    const place = document.createElement("td");
+    place.className = "ranking-place";
+    place.textContent = ["🥇", "🥈", "🥉"][index] || String(index + 1);
+    const name = document.createElement("td");
+    name.className = "ranking-name";
+    name.textContent = player.name;
+    const points = document.createElement("td");
+    points.className = "ranking-points";
+    points.textContent = String(player.points ?? 0);
+    row.append(place, name, points);
+    body.append(row);
+  });
+}
+
+function updatePlayerLobby(room) {
+  latestRoom = room;
+  const count = `${room.players.length} / ${room.maxPlayers}`;
+  $("playerCount").textContent = count;
+  $("playerRoomCode").textContent = room.code;
+  renderPlayers(room.players, $("playerList"));
+  $("emptyPlayers").classList.toggle("hidden", room.players.length > 0);
+  renderRanking(room.players);
+  $("connectionText").textContent = "Verbunden – Warte auf den Spielleiter";
+}
+
+$("showMaster").onclick = () => show("master");
+$("showJoin").onclick = () => show("join");
+document.querySelectorAll(".back").forEach(button => button.onclick = () => show("home"));
+
+$("max").oninput = event => { $("maxVal").textContent = event.target.value; };
+
+$("login").onclick = async () => {
+  setMessage("loginMsg", "");
+  try {
+    const response = await fetch("/api/master/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("password").value })
+    });
+    const data = await response.json();
+    if (response.ok && data.ok) { location.reload(); return; }
+    setMessage("loginMsg", data.error || "Anmeldung fehlgeschlagen.");
+  } catch { setMessage("loginMsg", "Server momentan nicht erreichbar."); }
+};
+
+async function masterLogout() {
+  await fetch("/api/master/logout", { method: "POST" });
+  location.reload();
+}
+$("logout").onclick = masterLogout;
+$("logoutBeforeRoom").onclick = masterLogout;
+
+$("create").onclick = async () => {
+  const response = await fetch("/api/rooms", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ maxPlayers: $("max").value })
+  });
+  const data = await response.json();
+  if (!response.ok) return alert(data.error || "Lobby konnte nicht erstellt werden.");
+  code = data.room.code;
+  role = "host";
+  $("code").textContent = code;
+  $("invite").href = data.inviteUrl;
+  $("invite").textContent = data.inviteUrl;
+  $("lobby").classList.remove("hidden");
+  $("masterDashboard").classList.remove("hidden");
+  $("logoutBeforeRoom").classList.add("hidden");
+  $("navNotice").classList.add("hidden");
+  $("dashCode").textContent = code;
+  $("dashInvite").href = data.inviteUrl;
+  $("dashInvite").textContent = data.inviteUrl;
+  $("dashMaxVal").textContent = data.room.maxPlayers;
+  $("masterBox").querySelector(".settings-card").classList.add("hidden");
+  socket.emit("host:join", { code }, result => {
+    if (result?.error) { alert(result.error); return; }
+    updateMasterDashboard(result.room);
+  });
+};
+
+
+function updateMasterDashboard(room) {
+  if (!room) return;
+  latestRoom = room;
+  $("dashCode").textContent = room.code;
+  $("dashCount").textContent = `${room.players.length} / ${room.maxPlayers}`;
+  $("dashMaxVal").textContent = room.maxPlayers;
+  $("masterPlays").checked = room.settings?.masterPlays !== false;
+  $("timeVal").textContent = room.settings?.answerTime ?? 20;
+  $("pointsVal").textContent = room.settings?.pointsPerQuestion ?? 100;
+  renderPlayers(room.players, $("dashboardPlayers"), true);
+  $("masterEmpty").classList.toggle("hidden", room.players.length > 0);
+}
+function saveMasterSettings() {
+  if (role !== "host" || !code) return;
+  socket.emit("host:update-settings", { code, settings: {
+    masterPlays: $("masterPlays").checked,
+    answerTime: Number($("timeVal").textContent),
+    pointsPerQuestion: Number($("pointsVal").textContent)
+  }}, result => {
+    if (result?.error) alert(result.error);
+    else if (result?.room) updateMasterDashboard(result.room);
+  });
+}
+$("masterPlays").onchange = saveMasterSettings;
+$("dashCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText(code); $("dashCopy").textContent = "✓"; }
+  catch { alert("Quizraum-Code: " + code); }
+};
+function adjustValue(id, delta, min, max) {
+  const el = $(id);
+  el.textContent = Math.max(min, Math.min(max, Number(el.textContent) + delta));
+  saveMasterSettings();
+}
+$("maxMinus").onclick = () => {
+  if (latestRoom && latestRoom.players.length > Number($("dashMaxVal").textContent) - 1) return alert("Die Spielerzahl kann nicht kleiner als die bereits beigetretene Spielerzahl sein.");
+  adjustValue("dashMaxVal", -1, 1, 20);
+  // Capacity changes are sent with the same settings event.
+  socket.emit("host:update-capacity", { code, maxPlayers: Number($("dashMaxVal").textContent) }, result => { if (result?.error) alert(result.error); });
+};
+$("maxPlus").onclick = () => {
+  adjustValue("dashMaxVal", 1, 1, 20);
+  socket.emit("host:update-capacity", { code, maxPlayers: Number($("dashMaxVal").textContent) }, result => { if (result?.error) alert(result.error); });
+};
+$("timeMinus").onclick = () => adjustValue("timeVal", -1, 1, 20);
+$("timePlus").onclick = () => adjustValue("timeVal", 1, 1, 20);
+$("pointsMinus").onclick = () => adjustValue("pointsVal", -10, 10, 1000);
+$("pointsPlus").onclick = () => adjustValue("pointsVal", 10, 10, 1000);
+$("resetMasterRoom").onclick = () => {
+  if (!confirm("Möchtest du den Quizraum wirklich zurücksetzen und alle Spieler entfernen?")) return;
+  socket.emit("host:reset-room", { code }, result => {
+    if (result?.error) alert(result.error);
+    else updateMasterDashboard(result.room);
+  });
+};
+$("leaveMasterRoom").onclick = () => {
+  if (!confirm("Quizraum verlassen? Der Raum wird geschlossen und die Spieler werden getrennt.")) return;
+  socket.emit("host:reset-room", { code }, () => {
+    $("masterDashboard").classList.add("hidden");
+    $("masterBox").querySelector(".settings-card").classList.remove("hidden");
+    $("logoutBeforeRoom").classList.remove("hidden");
+    $("lobby").classList.add("hidden");
+    role = ""; code = ""; latestRoom = null;
+  });
+};
+
+$("copyCode").onclick = async () => {
+  try { await navigator.clipboard.writeText($("code").textContent); $("copyCode").textContent = "Kopiert!"; }
+  catch { alert("Code: " + $("code").textContent); }
+};
+
+$("joinBtn").onclick = () => {
+  const roomCode = normalizeCode($("roomCode").value);
+  const name = $("playerName").value.trim();
+  setMessage("joinMsg", "");
+  socket.emit("player:join", { code: roomCode, name }, result => {
+    if (result?.error) { setMessage("joinMsg", result.error); return; }
+    code = roomCode;
+    role = "player";
+    currentPlayerName = name;
+    $("joinForm").classList.add("hidden");
+    $("playerLobby").classList.remove("hidden");
+    $("waitingTitle").textContent = `Willkommen, ${name}!`;
+    $("playerStatus").textContent = result.reconnected
+      ? "Du bist wieder verbunden. Warte auf den Spielleiter …"
+      : "Der Spielleiter bereitet das Quiz vor. Bitte warten …";
+    updatePlayerLobby(result.room);
+  });
+};
+
+$("copyPlayerCode").onclick = async () => {
+  try { await navigator.clipboard.writeText(code); $("copyPlayerCode").textContent = "✓"; }
+  catch { alert("Quizraum-Code: " + code); }
+};
+
+$("leaveRoom").onclick = () => {
+  socket.emit("player:leave", { code }, () => {
+    $("playerLobby").classList.add("hidden");
+    $("joinForm").classList.remove("hidden");
+    $("roomCode").value = "";
+    $("playerName").value = "";
+    role = "";
+    code = "";
+    currentPlayerName = "";
+  });
+};
+
+socket.on("room:update", room => {
+  if (room.code !== code) return;
+  if (role === "host") {
+    $("count").textContent = `${room.players.length} von ${room.maxPlayers} Spielern`;
+    renderPlayers(room.players, $("hostPlayers"), true);
+    updateMasterDashboard(room);
+  } else if (role === "player") {
+    updatePlayerLobby(room);
+  }
+});
+
+socket.on("player:removed", data => {
+  $("playerLobby").classList.add("hidden");
+  $("joinForm").classList.remove("hidden");
+  setMessage("joinMsg", data?.message || "Du wurdest aus der Lobby entfernt.");
+  role = ""; code = ""; currentPlayerName = "";
+});
+
+
+// Master-Navigation: Dashboard ist direkt nach dem Login erreichbar.
+document.querySelectorAll(".nav-item").forEach(button => {
+  button.addEventListener("click", () => {
+    document.querySelectorAll(".nav-item").forEach(item => item.classList.toggle("active", item === button));
+    const view = button.dataset.view;
+    $("questionsView").classList.toggle("hidden", view !== "questions");
+    $("citiesView").classList.toggle("hidden", view !== "cities");
+    $("backupView").classList.toggle("hidden", view !== "backup");
+    if (view === "dashboard") {
+      $("masterDashboard").classList.remove("hidden");
+      $("navNotice").classList.add("hidden");
+      return;
+    }
+    $("masterDashboard").classList.add("hidden");
+    if (view === "questions") {
+      $("navNotice").classList.add("hidden");
+      loadQuestionStore();
+      return;
+    }
+    if (view === "backup") {
+      $("navNotice").classList.add("hidden");
+      refreshDriveStatus();
+      return;
+    }
+    if (view === "cities") {
+      $("navNotice").classList.add("hidden");
+      loadCityStore();
+      setTimeout(initCityMap, 80);
+      return;
+    }
+    const labels = { control: "Spielsteuerung", rounds: "Quizrunden", players: "Spieler & Teams", stats: "Statistiken", settings: "Einstellungen", design: "Design & Sounds", security: "Sicherheit & Zugriff", export: "PDF & Export", system: "System & Wartung" };
+    $("navNotice").textContent = `${labels[view]} – dieser Bereich wird in den nächsten Entwicklungsschritten eingerichtet.`;
+    $("navNotice").classList.remove("hidden");
+  });
+});
+
+
+
+// Fragenbibliothek – V1.6.7
+let questionStore = { categories: [], questions: [], locations: [] };
+async function questionApi(url, options={}) {
+  const response = await fetch(url, { ...options, headers: { "Content-Type":"application/json", ...(options.headers||{}) } });
+  const data = await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(data.error || "Anfrage fehlgeschlagen.");
+  return data;
+}
+function setQuestionMessage(message, kind="") {
+  const el=$("questionMessage"); if (!el) return;
+  el.textContent=message; el.className="message"+(kind?` question-message-${kind}`:"");
+}
+function renderQuestionStore() {
+  const cat=$("questionCategory"), filter=$("questionCategoryFilter");
+  const selected=cat.value, filterSelected=filter.value;
+  cat.innerHTML=""; filter.innerHTML='<option value="">Alle Kategorien</option>';
+  questionStore.categories.forEach(name=>{const o=document.createElement("option");o.value=name;o.textContent=name;cat.append(o);const f=document.createElement("option");f.value=name;f.textContent=name;filter.append(f);});
+  if(questionStore.categories.includes(selected))cat.value=selected;
+  if(questionStore.categories.includes(filterSelected))filter.value=filterSelected;
+  $("categoryChips").innerHTML="";
+  questionStore.categories.forEach(name=>{const chip=document.createElement("span");chip.className="category-chip";chip.textContent=name;$("categoryChips").append(chip);});
+  const term=$("questionSearch").value.trim().toLocaleLowerCase("de-DE"), category=filter.value;
+  const list=$("questionList");list.innerHTML="";
+  const matches=questionStore.questions.filter(q=>(!category||q.category===category)&&(!term||(q.text+" "+q.category).toLocaleLowerCase("de-DE").includes(term)));
+  if(!matches.length){const p=document.createElement("p");p.className="empty-state";p.textContent="Noch keine passenden Fragen gespeichert.";list.append(p);return;}
+  const labels={multiple_choice:"Multiple Choice",picture:"Bilderrätsel",map:"Städte auf Karte",estimate:"Schätzfrage",true_false:"Richtig oder falsch"};
+  matches.forEach(q=>{const card=document.createElement("article");card.className="question-item";const title=document.createElement("strong");title.textContent=q.text;const meta=document.createElement("div");meta.className="question-meta";meta.textContent=`${q.category} · ${labels[q.type]||q.type}`;const actions=document.createElement("div");actions.className="question-item-actions";const edit=document.createElement("button");edit.textContent="Bearbeiten";edit.onclick=()=>editQuestion(q);const del=document.createElement("button");del.textContent="Löschen";del.className="delete-question";del.onclick=()=>deleteQuestion(q);actions.append(edit,del);card.append(title,meta,actions);list.append(card);});
+}
+async function loadQuestionStore(){try{questionStore=await questionApi("/api/master/questions");renderQuestionStore();}catch(e){setQuestionMessage(e.message,"error");}}
+function resetQuestionForm(){$("questionForm").reset();$("editingQuestionId").value="";$("questionFormTitle").textContent="Neue Frage anlegen";$("questionOptionsWrap").classList.remove("hidden");setQuestionMessage("");}
+function editQuestion(q){$("editingQuestionId").value=q.id;$("questionText").value=q.text;$("questionType").value=q.type;$("questionCategory").value=q.category;$("questionOptions").value=(q.options||[]).join("\n");$("questionAnswer").value=q.answer;$("questionFormTitle").textContent="Frage bearbeiten";$("questionForm").scrollIntoView({behavior:"smooth",block:"start"});}
+async function deleteQuestion(q){if(!confirm(`Frage wirklich löschen?\n\n${q.text}`))return;try{questionStore=await questionApi(`/api/master/questions/${encodeURIComponent(q.id)}`,{method:"DELETE"});renderQuestionStore();}catch(e){alert(e.message);}}
+$("newQuestion").onclick=resetQuestionForm;$("cancelQuestionEdit").onclick=resetQuestionForm;
+$("questionSearch").oninput=renderQuestionStore;$("questionCategoryFilter").onchange=renderQuestionStore;
+$("questionType").onchange=()=>{$("questionOptionsWrap").classList.toggle("hidden",$("questionType").value!=="multiple_choice");};
+$("questionForm").onsubmit=async event=>{event.preventDefault();const id=$("editingQuestionId").value;const payload={text:$("questionText").value,type:$("questionType").value,category:$("questionCategory").value,options:$("questionOptions").value.split("\n").map(x=>x.trim()).filter(Boolean),answer:$("questionAnswer").value};try{const result=await questionApi(id?`/api/master/questions/${encodeURIComponent(id)}`:"/api/master/questions",{method:id?"PUT":"POST",body:JSON.stringify(payload)});questionStore=result.store;renderQuestionStore();resetQuestionForm();setQuestionMessage("Frage wurde gespeichert.","success");}catch(e){setQuestionMessage(e.message,"error");}};
+$("categoryForm").onsubmit=async event=>{event.preventDefault();try{questionStore=await questionApi("/api/master/categories",{method:"POST",body:JSON.stringify({name:$("newCategoryName").value})});$("newCategoryName").value="";renderQuestionStore();}catch(e){alert(e.message);}};
+
+
+
+// Städteverwaltung – V1.6.11
+const cityStates = [
+  "Baden-Württemberg", "Bayern", "Berlin", "Brandenburg", "Bremen", "Hamburg",
+  "Hessen", "Mecklenburg-Vorpommern", "Niedersachsen", "Nordrhein-Westfalen",
+  "Rheinland-Pfalz", "Saarland", "Sachsen", "Sachsen-Anhalt", "Schleswig-Holstein", "Thüringen"
+];
+let cityLocations = [];
+let cityMap = null;
+let cityMarker = null;
+let selectedCityPoint = null;
+
+function cityMessage(message, kind="") {
+  const el = $("cityMessage");
+  if (!el) return;
+  el.textContent = message;
+  el.className = "message" + (kind ? ` question-message-${kind}` : "");
+}
+function setCityPoint(lat, lng) {
+  selectedCityPoint = { lat: Number(lat), lng: Number(lng) };
+  if (cityMap) {
+    if (cityMarker) cityMarker.setLatLng([lat, lng]);
+    else cityMarker = L.marker([lat, lng]).addTo(cityMap);
+    cityMap.setView([lat, lng], Math.max(cityMap.getZoom(), 10));
+  }
+  $("cityCoordinates").textContent = `Kartenpunkt ausgewählt: ${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
+}
+function initCityMap() {
+  const el = $("cityMap");
+  if (!el || el.offsetWidth === 0 || typeof L === "undefined") return;
+  if (!cityMap) {
+    cityMap = L.map(el).setView([51.1, 10.4], 6);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
+    }).addTo(cityMap);
+    cityMap.on("click", event => setCityPoint(event.latlng.lat, event.latlng.lng));
+  }
+  setTimeout(() => cityMap.invalidateSize(), 100);
+}
+async function loadCityStore() {
+  try {
+    const data = await questionApi("/api/master/locations");
+    cityLocations = data.locations || [];
+    const state = $("cityState"), listState = $("cityListState");
+    const previous = state.value, previousList = listState.value;
+    state.innerHTML = ""; listState.innerHTML = "";
+    cityStates.forEach(name => {
+      const a = document.createElement("option"); a.value = name; a.textContent = name; state.append(a);
+      const b = document.createElement("option"); b.value = name; b.textContent = name; listState.append(b);
+    });
+    if (cityStates.includes(previous)) state.value = previous;
+    if (cityStates.includes(previousList)) listState.value = previousList;
+    renderCityList();
+  } catch (error) {
+    $("cityList").textContent = error.message;
+    cityMessage(error.message, "error");
+  }
+}
+function renderStateOverview() {
+  const body = $("stateOverviewBody");
+  if (!body) return;
+  body.innerHTML = "";
+  const counts = new Map(cityStates.map(name => [name, 0]));
+  cityLocations.forEach(item => {
+    if (counts.has(item.state)) counts.set(item.state, counts.get(item.state) + 1);
+  });
+  let total = 0;
+  cityStates.forEach(name => {
+    const count = counts.get(name) || 0;
+    total += count;
+    const row = document.createElement("tr");
+    row.className = "state-overview-row";
+    const stateCell = document.createElement("td");
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "state-overview-link";
+    open.textContent = name;
+    open.setAttribute("aria-label", `${name}: ${count} Orte anzeigen`);
+    open.addEventListener("click", () => {
+      $("cityListState").value = name;
+      renderCityList();
+      $("cityList").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    stateCell.append(open);
+    const countCell = document.createElement("td");
+    countCell.className = "state-overview-count";
+    countCell.textContent = String(count);
+    row.append(stateCell, countCell);
+    body.append(row);
+  });
+  $("stateOverviewTotal").textContent = String(total);
+  $("cityGrandTotal").textContent = `${total} ${total === 1 ? "Ort" : "Orte"} gesamt`;
+}
+function renderCityList() {
+  renderStateOverview();
+  const selected = $("cityListState").value;
+  const list = $("cityList");
+  list.innerHTML = "";
+  const matches = cityLocations.filter(item => item.state === selected).sort((a,b) => a.name.localeCompare(b.name, "de"));
+  $("cityCount").textContent = `${matches.length} ${matches.length === 1 ? "Ort" : "Orte"} in ${selected}`;
+  if (!matches.length) {
+    const empty = document.createElement("p"); empty.className = "empty-state"; empty.textContent = "In diesem Bundesland sind noch keine Orte gespeichert."; list.append(empty); return;
+  }
+  matches.forEach(item => {
+    const row = document.createElement("article"); row.className = "city-item";
+    const details = document.createElement("div");
+    const name = document.createElement("strong"); name.textContent = item.name;
+    const coords = document.createElement("small"); coords.textContent = `${Number(item.lat).toFixed(4)}, ${Number(item.lng).toFixed(4)}`;
+    details.append(name, coords);
+    const actions = document.createElement("div"); actions.className = "city-item-actions";
+    const show = document.createElement("button"); show.type = "button"; show.textContent = "Karte"; show.onclick = () => {
+      setTimeout(initCityMap, 50);
+      document.querySelector('[data-view="cities"]').click();
+      setTimeout(() => { if (cityMap) { cityMap.setView([item.lat, item.lng], 12); setCityPoint(item.lat, item.lng); } }, 180);
+    };
+    const del = document.createElement("button"); del.type = "button"; del.className = "delete-question"; del.textContent = "Löschen";
+    del.onclick = async () => {
+      if (!confirm(`${item.name} wirklich aus ${item.state} löschen?`)) return;
+      try {
+        const data = await questionApi(`/api/master/locations/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+        cityLocations = data.locations || []; renderCityList();
+      } catch (error) { alert(error.message); }
+    };
+    actions.append(show, del); row.append(details, actions); list.append(row);
+  });
+}
+$("cityListState").addEventListener("change", renderCityList);
+$("citySearchButton").addEventListener("click", async () => {
+  const query = $("citySearch").value.trim() || $("cityName").value.trim();
+  if (!query) { cityMessage("Bitte zuerst einen Ortsnamen eingeben.", "error"); return; }
+  const state = $("cityState").value;
+  const search = `${query}, ${state}, Deutschland`;
+  const results = $("citySearchResults");
+  results.textContent = "Suche läuft …";
+  cityMessage("");
+  try {
+    const response = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&countrycodes=de&q=${encodeURIComponent(search)}`, { headers: { "Accept": "application/json" } });
+    if (!response.ok) throw new Error("Kartensuche momentan nicht erreichbar.");
+    const found = await response.json();
+    results.innerHTML = "";
+    if (!found.length) { results.textContent = "Kein Treffer gefunden. Du kannst den Kartenpunkt auch direkt anklicken."; return; }
+    found.forEach(result => {
+      const button = document.createElement("button"); button.type = "button"; button.className = "city-search-result";
+      button.textContent = result.display_name;
+      button.onclick = () => {
+        if (!$("cityName").value.trim()) $("cityName").value = query;
+        setCityPoint(Number(result.lat), Number(result.lon));
+        results.innerHTML = "";
+      };
+      results.append(button);
+    });
+  } catch (error) { results.textContent = error.message; }
+});
+$("cityForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!selectedCityPoint) { cityMessage("Bitte zuerst den Kartenpunkt auswählen.", "error"); return; }
+  const payload = { state: $("cityState").value, name: $("cityName").value.trim(), lat: selectedCityPoint.lat, lng: selectedCityPoint.lng };
+  try {
+    const data = await questionApi("/api/master/locations", { method: "POST", body: JSON.stringify(payload) });
+    cityLocations = data.locations || [];
+    $("cityListState").value = payload.state;
+    $("cityName").value = ""; $("citySearch").value = "";
+    $("citySearchResults").innerHTML = "";
+    selectedCityPoint = null;
+    if (cityMarker) { cityMap.removeLayer(cityMarker); cityMarker = null; }
+    $("cityCoordinates").textContent = "Noch kein Kartenpunkt ausgewählt.";
+    renderCityList();
+    cityMessage(`${payload.name} wurde gespeichert. Die Fragenbibliothek bleibt erhalten (${data.questionCount} Fragen).`, "success");
+  } catch (error) { cityMessage(error.message, "error"); }
+});
+
+const inviteMatch = location.pathname.match(/^\/join\/([A-Z0-9]+)/i);
+if (inviteMatch) { show("join"); $("roomCode").value = inviteMatch[1].toUpperCase(); }
+
+fetch("/api/master/status").then(response => response.json()).then(data => {
+  if (data.loggedIn) {
+    $("loginBox").classList.add("hidden");
+    $("masterBox").classList.remove("hidden");
+    $("masterDashboard").classList.remove("hidden");
+    $("logoutBeforeRoom").classList.remove("hidden");
+    $("dashCode").textContent = "Noch kein Raum";
+    $("dashCount").textContent = "0 / 20";
+    $("dashInvite").textContent = "Noch kein Einladungslink vorhanden";
+    $("dashInvite").removeAttribute("href");
+  }
+}).catch(() => {});
+
+
+// V1.6.9 – Google-Drive-Datensicherung
+async function refreshDriveStatus(){
+  const statusEl=$("driveStatus"); if(!statusEl) return;
+  try{
+    const data=await questionApi("/api/master/drive/status");
+    statusEl.textContent=data.status + (data.lastSync ? " · " + new Date(data.lastSync).toLocaleString("de-DE") : "");
+    statusEl.classList.toggle("is-connected",!!data.reachable);
+    if(data.error) { setDriveMessage(data.error,"error"); }
+    else if(data.reachable) { setDriveMessage(data.libraryExists ? "Google Drive ist erreichbar. Eine Fragenbibliothek ist bereits vorhanden." : "Google Drive ist erreichbar. Es ist noch keine Fragenbibliothek gespeichert.","success"); }
+  }catch(e){
+    statusEl.textContent="Verbindungsprüfung fehlgeschlagen";
+    statusEl.classList.remove("is-connected");
+    setDriveMessage(e.message,"error");
+  }
+}
+function setDriveMessage(message,kind="success"){
+  const el=$("driveMessage"); if(!el)return;
+  el.textContent=message; el.className=`message question-message-${kind}`;
+}
+const driveRefreshButton=$("driveRefresh");
+if(driveRefreshButton) driveRefreshButton.onclick=refreshDriveStatus;
+const driveBackupButton=$("driveBackupNow");
+if(driveBackupButton) driveBackupButton.onclick=async()=>{
+  if(!confirm("Die aktuelle lokale Fragenbibliothek wird in Google Drive gespeichert. Ein vorhandener Cloud-Bestand wird dabei ersetzt. Fortfahren?")) return;
+  driveBackupButton.disabled=true; driveBackupButton.textContent="Sicherung läuft …";
+  try{const data=await questionApi("/api/master/drive/backup",{method:"POST",body:"{}"});setDriveMessage(`Sicherung erfolgreich: ${data.questionCount} Fragen und ${data.categoryCount} Kategorien wurden in Google Drive gespeichert.`);}
+  catch(e){setDriveMessage(e.message,"error");}
+  finally{driveBackupButton.disabled=false;driveBackupButton.textContent="↑ Jetzt zu Google Drive sichern";await refreshDriveStatus();}
+};
+const driveRestoreButton=$("driveRestoreNow");
+if(driveRestoreButton) driveRestoreButton.onclick=async()=>{
+  if(!confirm("Achtung: Der lokale Fragenbestand wird durch den Stand aus Google Drive ersetzt. Vorherige lokale Änderungen können dadurch verloren gehen. Hast du eine aktuelle Sicherung? Fortfahren?")) return;
+  driveRestoreButton.disabled=true; driveRestoreButton.textContent="Lade …";
+  try{const data=await questionApi("/api/master/drive/restore",{method:"POST",body:"{}"});questionStore=data.store;renderQuestionStore();setDriveMessage(`Wiederherstellung erfolgreich: ${data.questionCount} Fragen wurden aus Google Drive geladen.`);}
+  catch(e){setDriveMessage(e.message,"error");}
+  finally{driveRestoreButton.disabled=false;driveRestoreButton.textContent="↓ Aus Google Drive laden";await refreshDriveStatus();}
+};
+const originalLoadQuestionStore=loadQuestionStore;
+loadQuestionStore=async function(){await originalLoadQuestionStore();await refreshDriveStatus();};

@@ -1,601 +1,507 @@
 const express = require("express");
 const http = require("http");
-const { Server } = require("socket.io");
-const path = require("path");
+const session = require("express-session");
+const crypto = require("crypto");
 const fs = require("fs");
+const path = require("path");
+const { Server } = require("socket.io");
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
+
+app.set("trust proxy", 1);
+
 const PORT = process.env.PORT || 3000;
-const publicDir = path.join(__dirname, "public");
-const saveDir = path.join(__dirname, "saves");
-if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, { recursive: true });
-app.use(express.static(publicDir));
+const DRIVE_SYNC_URL = process.env.GOOGLE_DRIVE_SCRIPT_URL || "";
+const DRIVE_SYNC_TOKEN = process.env.GOOGLE_DRIVE_SYNC_TOKEN || "";
+let driveSyncState = { configured: !!(DRIVE_SYNC_URL && DRIVE_SYNC_TOKEN), status: "Nicht verbunden", lastSync: null, error: null };
+const PASSWORD = process.env.MASTER_PASSWORD;
 
-// Explicit routes for Render/browser access.
-app.get("/", (req, res) => res.sendFile(path.join(publicDir, "index.html")));
-app.get("/overlay.html", (req, res) => res.sendFile(path.join(publicDir, "overlay.html")));
-app.get("/player.html", (req, res) => res.sendFile(path.join(publicDir, "player.html")));
+if (!PASSWORD) {
+  console.error("FEHLER: MASTER_PASSWORD ist in Render nicht gesetzt.");
+}
 
-app.get("/health", (req, res) => res.status(200).json({ ok: true, service: "AGRARPOLY" }));
+app.use(express.json());
+
+const sessionMiddleware = session({
+  secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex"),
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    maxAge: 8 * 60 * 60 * 1000
+  }
+});
+
+app.use(sessionMiddleware);
+io.engine.use(sessionMiddleware);
+app.use(express.static("public"));
 
 const rooms = new Map();
-const CARD_COUNT = 20;
+const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 function makeCode() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let c;
-  do c = Array.from({ length: 5 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
-  while (rooms.has(c));
-  return c;
+  let value;
+  do {
+    value = Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+  } while (rooms.has(value));
+  return value;
 }
 
-function shuffle(cards) {
-  const a = [...cards];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
+function normalizeName(name) {
+  return String(name || "").trim().replace(/\s+/g, " ").toLocaleLowerCase("de-DE");
 }
 
-function makeCards() {
-  return shuffle([
-    { id: 1, title: "Glückstag", text: "+2 Punkte", type: "info", value: 2 },
-    { id: 2, title: "Jackpot", text: "+5 Punkte", type: "info", value: 5 },
-    { id: 3, title: "Pechsträhne", text: "−2 Punkte", type: "info", value: -2 },
-    { id: 4, title: "Doppelwurf", text: "Gewürfelte Zahl zählt doppelt", type: "info", value: 0 },
-    { id: 5, title: "Team-Bonus", text: "Alle Spieler +1", type: "info", value: 1 },
-    { id: 6, title: "Großer Rückschlag", text: "−5 Punkte", type: "info", value: -5 },
-    { id: 7, title: "Zusatzrunde", text: "Noch einmal würfeln", type: "info", value: 0 },
-    { id: 8, title: "Schutzschild", text: "Nächster negativer Effekt hat keine Wirkung", type: "info", value: 0 },
-    { id: 9, title: "Volltanken", text: "+3 Punkte", type: "info", value: 3 },
-    { id: 10, title: "Reparatur", text: "Entfernt −2 Punkte", type: "info", value: 0 },
-    { id: 11, title: "Diebstahl", text: "2 Punkte von einem anderen Spieler stehlen", type: "info", value: 0 },
-    { id: 12, title: "Platztausch", text: "Position mit einem Spieler tauschen", type: "info", value: 0 },
-    { id: 13, title: "Aussetzen", text: "Nächster Spieler setzt eine Runde aus", type: "info", value: 0 },
-    { id: 14, title: "Zufall", text: "1–3 Punkte gewinnen oder verlieren", type: "info", value: 0 },
-    { id: 15, title: "Freunde helfen", text: "Gewählter Spieler +2 Punkte", type: "info", value: 2 },
-    { id: 16, title: "Zusatzladung", text: "+4 Punkte", type: "info", value: 4 },
-    { id: 17, title: "Wetterpech", text: "−3 Punkte", type: "info", value: -3 },
-    { id: 18, title: "Sonderbonus", text: "+3 Punkte", type: "info", value: 3 },
-    { id: 19, title: "Mystery", text: "Überraschungseffekt", type: "info", value: 0 },
-    { id: 20, title: "Zeitdruck", text: "−1 Punkt", type: "info", value: -1 }
-  ]);
-}
-
-function cardPublic(card) {
-  return { title: card.title, text: card.text, type: card.type, value: card.value };
-}
-
-function publicState(room, socketId, role) {
-  const ownPlayer = room.players.find(p => p.socketId === socketId);
-  const event = room.event ? {
-    playerId: room.event.playerId,
-    rollValue: room.event.rollValue,
-    accessGranted: !!room.event.accessGranted,
-    revealedSlot: room.event.revealedSlot ?? null,
-    revealedCard: room.event.revealedCard ? cardPublic(room.event.revealedCard) : null,
-    popupClosed: !!room.event.popupClosed,
-    dicePopupClosed: !!room.event.dicePopupClosed,
-    // IMPORTANT: only card backs are sent after the master grants access.
-    cards: (room.event.accessGranted && (role === "observer" || ((role === "player") || (role === "master" && room.masterParticipates)) && ownPlayer?.id === room.event.playerId))
-      ? Array.from({ length: CARD_COUNT }, (_, i) => {
-          const revealed = room.event.revealedSlot === i ? room.event.revealedCard : null;
-          return revealed ? { slot: i, revealed: true, ...cardPublic(revealed) } : { slot: i, revealed: false };
-        })
-      : undefined,
-    // Master receives only the number of hidden slots, never their titles or effects.
-    masterCardSlots: (role === "master" && room.event) ? CARD_COUNT : undefined
-  } : null;
-
-  const lastEvent = room.lastEvent && (
-    role === "master" || role === "observer" || ownPlayer?.id === room.lastEvent.playerId
-  ) ? cardPublic(room.lastEvent.card) : null;
-
+function roomView(room) {
   return {
     code: room.code,
-    saveSlot: normalizeSlot(room.saveSlot),
-    started: room.started,
-    released: room.released,
-    currentPlayer: room.currentPlayer,
-    round: room.round,
-    players: room.players.map(p => ({
-      id: p.id,
-      name: p.name,
-      total: p.total,
-      // Other players never receive another player's roll.
-      last: role === "master" || p.socketId === socketId || role === "observer" ? p.last : null,
-      rolled: p.rolled,
-      active: room.started && room.currentPlayer === p.id,
-      connected: !!p.socketId,
-      isMasterPlayer: !!p.isMasterPlayer,
-      // The Master/OBS may see the cards already revealed by every player.
-      // A normal player only sees their own revealed card.
-      eventCard: p.eventCard && (role === "master" || role === "observer" || p.socketId === socketId)
-        ? cardPublic(p.eventCard)
-        : null
-    })),
-    isMaster: room.master === socketId,
-    masterParticipates: !!room.masterParticipates,
-    masterPlayerId: room.masterPlayerId ?? null,
-    masterChoiceMade: !!room.masterChoiceMade,
-    event,
-    lastEvent,
-    eventResultPlayerId: room.lastEvent?.playerId ?? null
-  };
-}
-
-function normalizeSlot(slot) {
-  const n = Number(slot);
-  return Number.isInteger(n) && n >= 1 && n <= 3 ? n : 1;
-}
-
-function savePath(code, slot = 1) {
-  const roomCode = String(code).toUpperCase();
-  return path.join(saveDir, `${roomCode}_slot${normalizeSlot(slot)}.json`);
-}
-
-function legacySavePath(code) {
-  return path.join(saveDir, `${String(code).toUpperCase()}.json`);
-}
-
-function slotInfo(code) {
-  return [1, 2, 3].map(slot => {
-    const file = savePath(code, slot);
-    if (fs.existsSync(file)) {
-      try {
-        const data = JSON.parse(fs.readFileSync(file, "utf8"));
-        return { slot, exists: true, round: Number(data.round) || 1, started: !!data.started, savedAt: data.savedAt || null };
-      } catch {}
-    }
-    if (slot === 1 && fs.existsSync(legacySavePath(code))) {
-      try {
-        const data = JSON.parse(fs.readFileSync(legacySavePath(code), "utf8"));
-        return { slot, exists: true, round: Number(data.round) || 1, started: !!data.started, savedAt: data.savedAt || null, legacy: true };
-      } catch {}
-    }
-    return { slot, exists: false };
-  });
-}
-
-function serializeRoom(room) {
-  return {
-    version: 2,
-    saveSlot: normalizeSlot(room.saveSlot),
-    savedAt: new Date().toISOString(),
-    code: room.code,
-    started: room.started,
-    currentPlayer: room.currentPlayer,
-    round: room.round,
-    released: room.released,
-    event: room.event,
-    lastEvent: room.lastEvent,
-    eventDeck: room.eventDeck,
-    masterParticipates: room.masterParticipates,
-    masterChoiceMade: room.masterChoiceMade,
-    masterPlayerId: room.masterPlayerId,
-    players: room.players.map(p => ({
-      id: p.id, name: p.name, total: p.total, last: p.last, rolled: p.rolled,
-      isMasterPlayer: !!p.isMasterPlayer, eventCard: p.eventCard || null
+    maxPlayers: room.maxPlayers,
+    settings: room.settings || { masterPlays: true, answerTime: 20, pointsPerQuestion: 100 },
+    players: [...room.players.entries()].map(([id, player]) => ({
+      id,
+      name: player.name,
+      connected: player.connected,
+      points: Number.isFinite(Number(player.points)) ? Number(player.points) : 0
     }))
   };
 }
 
-function saveRoom(room, slot = room.saveSlot || 1) {
+const questionStorePath = path.join(__dirname, "data", "questions.json");
+function readQuestionStore() {
   try {
-    const saveSlot = normalizeSlot(slot);
-    room.saveSlot = saveSlot;
-    fs.writeFileSync(savePath(room.code, saveSlot), JSON.stringify(serializeRoom(room), null, 2), "utf8");
-    return true;
-  } catch (err) {
-    console.error("[SAVE] Fehler:", err.message);
-    return false;
-  }
-}
-
-function loadRoomFromFile(code, slot = 1) {
-  try {
-    const saveSlot = normalizeSlot(slot);
-    let file = savePath(code, saveSlot);
-    if (saveSlot === 1 && !fs.existsSync(file) && fs.existsSync(legacySavePath(code))) file = legacySavePath(code);
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!Array.isArray(data.players) || !data.players.length) return null;
-    return data;
+    const store = JSON.parse(fs.readFileSync(questionStorePath, "utf8"));
+    if (!Array.isArray(store.categories)) store.categories = ["Allgemeinwissen", "Geografie", "Landwirtschaft", "Technik"];
+    if (!Array.isArray(store.questions)) store.questions = [];
+    if (!Array.isArray(store.locations)) store.locations = [];
+    return store;
   } catch {
-    return null;
+    return { categories: ["Allgemeinwissen", "Geografie", "Landwirtschaft", "Technik"], questions: [], locations: [] };
   }
 }
+function writeQuestionStore(store) {
+  fs.mkdirSync(path.dirname(questionStorePath), { recursive: true });
+  fs.writeFileSync(questionStorePath, JSON.stringify(store, null, 2), "utf8");
+  // Drive-Synchronisierung läuft im Hintergrund; lokale Speicherung bleibt die sofortige Rückfallebene.
+  if (DRIVE_SYNC_URL && DRIVE_SYNC_TOKEN) syncStoreToDrive(store).catch(() => {});
+}
 
-function broadcast(room) {
-  for (const id of room.members) {
-    io.to(id).emit("state", publicState(room, id, io.sockets.sockets.get(id)?.data?.role));
+const FEDERAL_STATES = [
+  "Baden-Württemberg", "Bayern", "Berlin", "Brandenburg", "Bremen", "Hamburg",
+  "Hessen", "Mecklenburg-Vorpommern", "Niedersachsen", "Nordrhein-Westfalen",
+  "Rheinland-Pfalz", "Saarland", "Sachsen", "Sachsen-Anhalt", "Schleswig-Holstein", "Thüringen"
+];
+
+async function loadCloudStoreIfLocalQuestionsMissing(store) {
+  if (store.questions.length || !DRIVE_SYNC_URL || !DRIVE_SYNC_TOKEN) return store;
+  try {
+    const result = await driveRequest({ action: "load" });
+    if (result.data && Array.isArray(result.data.questions) && Array.isArray(result.data.categories)) {
+      const restored = { ...result.data, locations: Array.isArray(result.data.locations) ? result.data.locations : [] };
+      fs.mkdirSync(path.dirname(questionStorePath), { recursive: true });
+      fs.writeFileSync(questionStorePath, JSON.stringify(restored, null, 2), "utf8");
+      return restored;
+    }
+  } catch (error) {
+    console.error("Google-Drive-Laden vor Ortsänderung:", error.message);
+  }
+  return store;
+}
+
+async function driveRequest(payload) {
+  if (!DRIVE_SYNC_URL || !DRIVE_SYNC_TOKEN) throw new Error("Google Drive ist noch nicht eingerichtet.");
+  const response = await fetch(DRIVE_SYNC_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify({ ...payload, token: DRIVE_SYNC_TOKEN }),
+    redirect: "follow"
+  });
+  if (!response.ok) throw new Error(`Google Drive antwortet mit HTTP ${response.status}.`);
+  const result = await response.json();
+  // Apps Script liefert success:true; ältere Bridge-Versionen nutzten ok:true.
+  if (result.success === false || result.ok === false) {
+    throw new Error(result.error || "Google Drive-Synchronisierung fehlgeschlagen.");
+  }
+  if (result.success !== true && result.ok !== true) {
+    throw new Error("Google Drive hat keine gültige Erfolgsantwort zurückgegeben.");
+  }
+  return result;
+}
+async function syncStoreToDrive(store) {
+  try {
+    await driveRequest({ action: "save", data: store });
+    driveSyncState = { configured: true, status: "Synchronisiert", lastSync: new Date().toISOString(), error: null };
+  } catch (error) {
+    driveSyncState = { ...driveSyncState, status: "Synchronisierung fehlgeschlagen", error: error.message };
+    console.error("Google-Drive-Sync:", error.message);
   }
 }
-
-function currentPlayer(room) {
-  return room.players[room.currentPlayer];
-}
-
-function advance(room) {
-  if (!room.players.length) return;
-  const firstPlayer = room.masterParticipates ? room.masterPlayerId : 1;
-  if (room.currentPlayer < room.players.length - 1) {
-    room.currentPlayer++;
-  } else {
-    room.currentPlayer = firstPlayer;
-    room.round++;
-    room.players.forEach(p => { p.rolled = false; p.last = null; });
+app.get("/api/master/drive/status", requireMaster, async (req, res) => {
+  const configured = !!(DRIVE_SYNC_URL && DRIVE_SYNC_TOKEN);
+  if (!configured) {
+    return res.json({ ...driveSyncState, configured: false, status: "Nicht eingerichtet", setupNeeded: true, reachable: false, libraryExists: false });
   }
-  room.started = true;
+
+  // Echter, nicht verändernder Verbindungstest: Die Bridge wird nur zum Laden
+  // abgefragt. Es werden dabei keine Daten in Google Drive geschrieben.
+  try {
+    const result = await driveRequest({ action: "load" });
+    const libraryExists = result.data !== null && result.data !== undefined;
+    if (libraryExists && (!Array.isArray(result.data.categories) || !Array.isArray(result.data.questions))) {
+      throw new Error("Google Drive ist erreichbar, aber die gespeicherte Fragenbibliothek hat ein ungültiges Format.");
+    }
+
+    const status = libraryExists
+      ? "Verbunden – Fragenbibliothek vorhanden"
+      : "Verbunden – noch keine Sicherung vorhanden";
+    driveSyncState = { ...driveSyncState, configured: true, status, error: null, reachable: true, libraryExists };
+    return res.json({ ...driveSyncState, configured: true, setupNeeded: false, reachable: true, libraryExists });
+  } catch (error) {
+    driveSyncState = { ...driveSyncState, configured: true, status: "Verbindungsfehler", error: error.message, reachable: false };
+    return res.status(502).json({ ...driveSyncState, configured: true, setupNeeded: false, reachable: false, libraryExists: false });
+  }
+});
+app.post("/api/master/drive/backup", requireMaster, async (req, res) => {
+  try {
+    const store = readQuestionStore();
+    await driveRequest({ action: "save", data: store });
+    driveSyncState = { configured: true, status: "Synchronisiert", lastSync: new Date().toISOString(), error: null };
+    res.json({ ok: true, questionCount: store.questions.length, categoryCount: store.categories.length, status: driveSyncState });
+  } catch (error) {
+    driveSyncState = { ...driveSyncState, status: "Sicherung fehlgeschlagen", error: error.message };
+    res.status(502).json({ error: error.message });
+  }
+});
+app.post("/api/master/drive/restore", requireMaster, async (req, res) => {
+  try {
+    const result = await driveRequest({ action: "load" });
+    if (!result.data) return res.status(404).json({ error: "In Google Drive ist noch keine Fragenbibliothek vorhanden. Sichere zuerst den lokalen Bestand." });
+    if (!Array.isArray(result.data.categories) || !Array.isArray(result.data.questions)) {
+      return res.status(422).json({ error: "Die Datei in Google Drive hat kein gültiges Fragenbibliothek-Format." });
+    }
+    // Erst nach erfolgreicher Validierung lokal ersetzen.
+    fs.mkdirSync(path.dirname(questionStorePath), { recursive: true });
+    fs.writeFileSync(questionStorePath, JSON.stringify(result.data, null, 2), "utf8");
+    driveSyncState = { configured: true, status: "Aus Google Drive geladen", lastSync: new Date().toISOString(), error: null };
+    res.json({ ok: true, store: result.data, questionCount: result.data.questions.length, status: driveSyncState });
+  } catch (error) {
+    driveSyncState = { ...driveSyncState, status: "Wiederherstellung fehlgeschlagen", error: error.message };
+    res.status(502).json({ error: error.message });
+  }
+});
+// Rückwärtskompatibilität für ältere Oberfläche-Versionen: synchronisieren bedeutete bisher laden.
+app.post("/api/master/drive/sync", requireMaster, async (req, res) => {
+  try {
+    const result = await driveRequest({ action: "load" });
+    if (!result.data || !Array.isArray(result.data.categories) || !Array.isArray(result.data.questions)) return res.status(404).json({ error: "Keine gültige Fragenbibliothek in Google Drive gefunden." });
+    fs.writeFileSync(questionStorePath, JSON.stringify(result.data, null, 2), "utf8");
+    driveSyncState = { configured: true, status: "Aus Google Drive geladen", lastSync: new Date().toISOString(), error: null };
+    res.json({ ok: true, store: result.data, status: driveSyncState });
+  } catch (error) { res.status(502).json({ error: error.message }); }
+});
+app.get("/api/master/locations", requireMaster, (req, res) => {
+  const store = readQuestionStore();
+  res.json({ states: FEDERAL_STATES, locations: store.locations || [] });
+});
+
+app.post("/api/master/locations", requireMaster, async (req, res) => {
+  const state = String(req.body?.state || "").trim();
+  const name = String(req.body?.name || "").trim().replace(/\\s+/g, " ");
+  const lat = Number(req.body?.lat);
+  const lng = Number(req.body?.lng);
+  if (!FEDERAL_STATES.includes(state)) return res.status(400).json({ error: "Bitte ein gültiges Bundesland auswählen." });
+  if (name.length < 2 || name.length > 100) return res.status(400).json({ error: "Der Ortsname muss 2 bis 100 Zeichen lang sein." });
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < 47 || lat > 56 || lng < 5 || lng > 16) {
+    return res.status(400).json({ error: "Bitte einen gültigen Standort in Deutschland auf der Karte auswählen." });
+  }
+  let store = readQuestionStore();
+  store = await loadCloudStoreIfLocalQuestionsMissing(store);
+  if (!Array.isArray(store.locations)) store.locations = [];
+  if (store.locations.some(x => x.state === state && x.name.toLocaleLowerCase("de-DE") === name.toLocaleLowerCase("de-DE"))) {
+    return res.status(409).json({ error: "Dieser Ort ist in diesem Bundesland bereits gespeichert." });
+  }
+  const location = { id: crypto.randomUUID(), state, name, lat, lng, createdAt: new Date().toISOString() };
+  store.locations.push(location);
+  store.locations.sort((a,b) => FEDERAL_STATES.indexOf(a.state) - FEDERAL_STATES.indexOf(b.state) || a.name.localeCompare(b.name, "de"));
+  writeQuestionStore(store);
+  res.status(201).json({ location, states: FEDERAL_STATES, locations: store.locations, questionCount: store.questions.length });
+});
+
+app.delete("/api/master/locations/:id", requireMaster, async (req, res) => {
+  let store = readQuestionStore();
+  store = await loadCloudStoreIfLocalQuestionsMissing(store);
+  const before = (store.locations || []).length;
+  store.locations = (store.locations || []).filter(x => x.id !== req.params.id);
+  if (store.locations.length === before) return res.status(404).json({ error: "Ort nicht gefunden." });
+  writeQuestionStore(store);
+  res.json({ states: FEDERAL_STATES, locations: store.locations });
+});
+
+app.get("/api/master/questions", requireMaster, (req, res) => res.json(readQuestionStore()));
+app.post("/api/master/categories", requireMaster, (req, res) => {
+  const name = String(req.body?.name || "").trim().replace(/\s+/g, " ");
+  if (name.length < 2 || name.length > 40) return res.status(400).json({ error: "Kategorie muss 2 bis 40 Zeichen lang sein." });
+  const store = readQuestionStore();
+  if (store.categories.some(x => x.toLocaleLowerCase("de-DE") === name.toLocaleLowerCase("de-DE"))) return res.status(409).json({ error: "Diese Kategorie gibt es bereits." });
+  store.categories.push(name); writeQuestionStore(store); res.json(store);
+});
+app.post("/api/master/questions", requireMaster, (req, res) => {
+  const b = req.body || {};
+  const text = String(b.text || "").trim();
+  const type = String(b.type || "");
+  const allowed = ["multiple_choice", "picture", "map", "estimate", "true_false"];
+  if (text.length < 5 || text.length > 500) return res.status(400).json({ error: "Die Frage muss 5 bis 500 Zeichen lang sein." });
+  if (!allowed.includes(type)) return res.status(400).json({ error: "Ungültiger Fragetyp." });
+  const store = readQuestionStore();
+  const category = String(b.category || "Allgemeinwissen").trim();
+  if (!store.categories.includes(category)) return res.status(400).json({ error: "Bitte eine vorhandene Kategorie auswählen." });
+  const options = Array.isArray(b.options) ? b.options.map(x => String(x).trim()).filter(Boolean).slice(0,4) : [];
+  if (type === "multiple_choice" && options.length < 2) return res.status(400).json({ error: "Multiple Choice benötigt mindestens zwei Antwortmöglichkeiten." });
+  const answer = String(b.answer || "").trim();
+  if (!answer) return res.status(400).json({ error: "Bitte die richtige Antwort eintragen." });
+  const question = { id: crypto.randomUUID(), text, type, category, options, answer, createdAt: new Date().toISOString() };
+  store.questions.unshift(question); writeQuestionStore(store); res.status(201).json({ question, store });
+});
+app.put("/api/master/questions/:id", requireMaster, (req, res) => {
+  const store = readQuestionStore(); const q = store.questions.find(x => x.id === req.params.id);
+  if (!q) return res.status(404).json({ error: "Frage nicht gefunden." });
+  const b = req.body || {}; const text = String(b.text || "").trim(); const type = String(b.type || "");
+  if (text.length < 5 || text.length > 500 || !["multiple_choice","picture","map","estimate","true_false"].includes(type)) return res.status(400).json({ error: "Bitte Frage und Fragetyp prüfen." });
+  const category = String(b.category || "").trim(); if (!store.categories.includes(category)) return res.status(400).json({ error: "Kategorie nicht gefunden." });
+  const options = Array.isArray(b.options) ? b.options.map(x=>String(x).trim()).filter(Boolean).slice(0,4) : [];
+  const answer = String(b.answer || "").trim(); if (!answer || (type === "multiple_choice" && options.length < 2)) return res.status(400).json({ error: "Antwortangaben sind unvollständig." });
+  Object.assign(q,{text,type,category,options,answer,updatedAt:new Date().toISOString()}); writeQuestionStore(store); res.json({store});
+});
+app.delete("/api/master/questions/:id", requireMaster, (req, res) => {
+  const store = readQuestionStore(); const before = store.questions.length;
+  store.questions = store.questions.filter(x => x.id !== req.params.id);
+  if (store.questions.length === before) return res.status(404).json({ error: "Frage nicht gefunden." });
+  writeQuestionStore(store); res.json(store);
+});
+
+function requireMaster(req, res, next) {
+  if (req.session && req.session.isMaster) return next();
+  return res.status(401).json({ error: "Bitte zuerst als Master anmelden." });
 }
 
-
-io.on("connection", socket => {
-  socket.on("observe", ({ code }) => {
-    const room = rooms.get(String(code || "").toUpperCase());
-    if (!room) return socket.emit("errorMsg", "Spielcode nicht gefunden.");
-    room.members.add(socket.id);
-    socket.join(room.code);
-    socket.data.room = room.code;
-    socket.data.role = "observer";
-    broadcast(room);
-  });
-
-  socket.on("create", ({ count }) => {
-    const room = {
-      code: makeCode(),
-      master: socket.id,
-      members: new Set([socket.id]),
-      started: false,
-      currentPlayer: 0,
-      round: 1,
-      released: false,
-      event: null,
-      lastEvent: null,
-      eventDeck: makeCards(),
-      masterParticipates: false,
-      masterChoiceMade: false,
-      masterPlayerId: 0,
-      players: [
-        { id: 0, name: "Master", total: 0, last: null, rolled: false, socketId: null, isMasterPlayer: true, eventCard: null },
-        ...Array.from({ length: Math.max(1, Math.min(100, Number(count) || 1)) }, (_, i) => ({
-          id: i + 1, name: `Spieler ${i + 1}`, total: 0, last: null, rolled: false, socketId: null, isMasterPlayer: false, eventCard: null
-        }))
-      ]
-    };
-    rooms.set(room.code, room);
-    socket.join(room.code);
-    socket.data.room = room.code;
-    socket.data.role = "master";
-    socket.data.playerId = null;
-    socket.emit("created", { code: room.code, slots: slotInfo(room.code) });
-    broadcast(room);
-  });
-
-  socket.on("loadSavedRoom", ({ code, slot }) => {
-    const roomCode = String(code || "").trim().toUpperCase();
-    const saveSlot = normalizeSlot(slot);
-    const data = loadRoomFromFile(roomCode, saveSlot);
-    if (!data) return socket.emit("errorMsg", `Kein Spielstand in Speicherplatz ${saveSlot} für diesen Spielcode gefunden.`);
-    if (rooms.has(roomCode)) return socket.emit("errorMsg", "Dieses Spiel läuft bereits auf dem Server.");
-
-    const room = {
-      code: roomCode, master: socket.id, members: new Set([socket.id]),
-      saveSlot,
-      started: !!data.started, currentPlayer: Number.isInteger(data.currentPlayer) ? data.currentPlayer : 0,
-      round: Number.isInteger(data.round) ? data.round : 1, released: !!data.released,
-      event: data.event || null, lastEvent: data.lastEvent || null,
-      eventDeck: Array.isArray(data.eventDeck) && data.eventDeck.length ? data.eventDeck : makeCards(),
-      masterParticipates: !!data.masterParticipates, masterChoiceMade: !!data.masterChoiceMade,
-      masterPlayerId: Number.isInteger(data.masterPlayerId) ? data.masterPlayerId : 0,
-      players: Array.isArray(data.players) ? data.players.map((p, i) => ({
-        id: Number.isInteger(p.id) ? p.id : i, name: p.name || `Spieler ${i + 1}`,
-        total: Number(p.total) || 0, last: p.last ?? null, rolled: !!p.rolled,
-        socketId: null, isMasterPlayer: !!p.isMasterPlayer, eventCard: p.eventCard || null
-      })) : []
-    };
-    const masterPlayer = room.players.find(p => p.isMasterPlayer);
-    if (masterPlayer) masterPlayer.socketId = room.masterParticipates ? socket.id : null;
-    rooms.set(room.code, room);
-    socket.join(room.code); socket.data.room = room.code; socket.data.role = "master";
-    socket.data.playerId = room.masterParticipates ? room.masterPlayerId : null;
-    socket.emit("created", { code: room.code, slots: slotInfo(room.code) });
-    broadcast(room);
-  });
-
-  socket.on("join", ({ code, name }) => {
-    const room = rooms.get(String(code || "").toUpperCase());
-    if (!room) return socket.emit("errorMsg", "Spielcode nicht gefunden.");
-    const free = room.players.find(p => !p.isMasterPlayer && !p.socketId);
-    if (!free) return socket.emit("errorMsg", "Alle Spielerplätze sind belegt.");
-    free.socketId = socket.id;
-    if (name && name.trim()) free.name = name.trim().slice(0, 30);
-    room.members.add(socket.id);
-    socket.join(room.code);
-    socket.data.room = room.code;
-    socket.data.role = "player";
-    socket.data.playerId = free.id;
-    socket.emit("joined", { code: room.code, playerId: free.id });
-    broadcast(room);
-  });
-
-  socket.on("rename", ({ name }) => {
-    const room = rooms.get(socket.data.room);
-    const p = room?.players[socket.data.playerId];
-    if (!room || socket.data.role !== "player" || !p) return;
-    p.name = (name || "").trim().slice(0, 30) || `Spieler ${p.id + 1}`;
-    broadcast(room);
-  });
-
-  socket.on("masterPlay", ({ participate, name }) => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master" || room.started) return;
-    const masterPlayer = room.players.find(p => p.isMasterPlayer);
-    if (!masterPlayer) return;
-    room.masterParticipates = !!participate;
-    room.masterChoiceMade = true;
-    masterPlayer.socketId = room.masterParticipates ? socket.id : null;
-    socket.data.playerId = room.masterParticipates ? masterPlayer.id : null;
-    masterPlayer.name = (name || "Master").trim().slice(0, 30) || "Master";
-    broadcast(room);
-  });
-
-  socket.on("start", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master" || !room.masterChoiceMade) return;
-    room.started = true;
-    room.currentPlayer = room.masterParticipates ? room.masterPlayerId : 1;
-    room.released = false;
-    room.event = null;
-    room.lastEvent = null;
-    room.eventDeck = makeCards();
-    const masterPlayer = room.players.find(p => p.isMasterPlayer);
-    if (masterPlayer) masterPlayer.socketId = room.masterParticipates ? socket.id : null;
-    room.players.forEach(p => { p.last = null; p.rolled = false; p.total = 0; p.eventCard = null; });
-    broadcast(room);
-  });
-
-  socket.on("release", () => {
-    const room = rooms.get(socket.data.room);
-    const p = room && currentPlayer(room);
-    if (!room || socket.data.role !== "master" || !room.started || room.released || room.event || !p || p.rolled || !p.socketId) return;
-    room.released = true;
-    broadcast(room);
-  });
-
-  socket.on("skip", () => {
-    const room = rooms.get(socket.data.room);
-    const p = room && currentPlayer(room);
-    if (!room || socket.data.role !== "master" || !room.started || room.released || room.event || !p || p.rolled) return;
-    p.last = null;
-    p.rolled = true;
-    advance(room);
-    broadcast(room);
-  });
-
-  socket.on("roll", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || !room.started || !room.released) return;
-
-    const isMasterPlayer = socket.data.role === "master" && room.masterParticipates;
-    const p = isMasterPlayer
-      ? room.players.find(x => x.isMasterPlayer && x.socketId === socket.id)
-      : (socket.data.role === "player" ? room.players[socket.data.playerId] : null);
-
-    if (!p) return socket.emit("errorMsg", "Du bist nicht als Spieler dieser Runde registriert.");
-    if (p.id !== room.currentPlayer) return socket.emit("errorMsg", "Du bist noch nicht an der Reihe.");
-    if (p.rolled) return socket.emit("errorMsg", "Du hast bereits gewürfelt.");
-
-    const value = Math.floor(Math.random() * 6) + 1;
-    p.last = value;
-    p.total += value;
-    p.rolled = true;
-    room.released = false;
-    room.eventDeck = makeCards();
-    room.event = { playerId: p.id, rollValue: value, accessGranted: false, revealedSlot: null, revealedCard: null, popupClosed: false, dicePopupClosed: false };
-    room.lastEvent = null;
-    broadcast(room);
-  });
-
-  // Master only decides whether the current player gets access to the 20 card backs.
-  socket.on("releaseEvent", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master" || !room.started || !room.event || room.event.accessGranted) return;
-    room.event.accessGranted = true;
-    broadcast(room);
-  });
-
-  // Current player OR Master may choose a hidden card. The Master can choose on behalf
-  // of the current player without receiving the hidden card mapping beforehand.
-  // No card effect is ever executed.
-  socket.on("claimEvent", ({ slot }) => {
-    const room = rooms.get(socket.data.room);
-    const isMaster = socket.data.role === "master";
-    const isMasterPlayer = isMaster && room?.masterParticipates;
-    const p = room && (isMasterPlayer ? room.players.find(x => x.isMasterPlayer) :
-      (isMaster ? room.players[room.currentPlayer] : room.players[socket.data.playerId]));
-    if (!room || (!isMaster && socket.data.role !== "player") || !room.started || !room.event?.accessGranted || !p) return;
-    if (p.id !== room.currentPlayer || room.event.playerId !== p.id || room.event.revealedSlot !== null) return;
-
-    const index = Number(slot);
-    if (!Number.isInteger(index) || index < 0 || index >= CARD_COUNT) return;
-
-    const card = room.eventDeck[index];
-    if (!card) return;
-    room.event.revealedSlot = index;
-    room.event.revealedCard = card;
-    room.event.popupClosed = false;
-    // Keep the revealed card on the player so the player overview can show it to everyone.
-    p.eventCard = card;
-    broadcast(room);
-  });
-
-  // Any connected player can close the shared dice popup for everyone.
-  socket.on("closeDicePopup", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || !room.event?.rollValue) return;
-    room.event.dicePopupClosed = true;
-    broadcast(room);
-  });
-
-  // Any player can close the shared event-card popup for everyone.
-  socket.on("closeEventPopup", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || !room.event?.revealedCard) return;
-    room.event.popupClosed = true;
-    broadcast(room);
-  });
-
-  // Master can skip the event-card phase entirely for the current player.
-  socket.on("skipEvent", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master" || !room.started || !room.event) return;
-    room.lastEvent = null;
-    room.event = null;
-    room.eventDeck = makeCards();
-    room.released = false;
-    advance(room);
-    broadcast(room);
-  });
-
-  // The master only continues after the card has been revealed.
-  // No card effect is executed. The revealed card is informational only.
-  socket.on("continueEvent", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master" || !room.started || !room.event?.revealedCard) return;
-    room.lastEvent = null;
-    room.event = null;
-    room.eventDeck = makeCards();
-    room.released = false;
-    advance(room);
-    broadcast(room);
-  });
-
-  socket.on("endGame", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    room.started = false;
-    room.released = false;
-    room.event = null;
-    room.lastEvent = null;
-    room.eventDeck = makeCards();
-    saveRoom(room, room.saveSlot || 1);
-    broadcast(room);
-  });
-
-  socket.on("getSaveSlots", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    socket.emit("saveSlots", { code: room.code, activeSlot: room.saveSlot || 1, slots: slotInfo(room.code) });
-  });
-
-  socket.on("saveGame", ({ slot } = {}) => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    const saveSlot = normalizeSlot(slot);
-    const ok = saveRoom(room, saveSlot);
-    socket.emit("saveResult", { ok, code: room.code, slot: saveSlot, slots: slotInfo(room.code) });
-  });
-
-  socket.on("loadGame", ({ slot } = {}) => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    const saveSlot = normalizeSlot(slot);
-    const data = loadRoomFromFile(room.code, saveSlot);
-    if (!data) return socket.emit("loadResult", { ok: false, slot: saveSlot, message: `Kein Spielstand in Speicherplatz ${saveSlot}.` });
-
-    room.saveSlot = saveSlot;
-    room.started = !!data.started;
-    room.currentPlayer = Number.isInteger(data.currentPlayer) ? data.currentPlayer : 0;
-    room.round = Number.isInteger(data.round) ? data.round : 1;
-    room.released = !!data.released;
-    room.event = data.event || null;
-    room.lastEvent = data.lastEvent || null;
-    room.eventDeck = Array.isArray(data.eventDeck) && data.eventDeck.length ? data.eventDeck : makeCards();
-    room.masterParticipates = !!data.masterParticipates;
-    room.masterChoiceMade = !!data.masterChoiceMade;
-    room.masterPlayerId = Number.isInteger(data.masterPlayerId) ? data.masterPlayerId : 0;
-    if (Array.isArray(data.players)) {
-      const existingSockets = new Map(room.players.map(p => [p.id, p.socketId]));
-      room.players = data.players.map((p, i) => ({
-        id: Number.isInteger(p.id) ? p.id : i,
-        name: p.name || `Spieler ${i + 1}`,
-        total: Number(p.total) || 0,
-        last: p.last ?? null,
-        rolled: !!p.rolled,
-        socketId: existingSockets.get(Number.isInteger(p.id) ? p.id : i) || null,
-        isMasterPlayer: !!p.isMasterPlayer,
-        eventCard: p.eventCard || null
-      }));
-    }
-    const masterPlayer = room.players.find(p => p.isMasterPlayer);
-    if (masterPlayer) masterPlayer.socketId = room.masterParticipates ? socket.id : null;
-    socket.data.playerId = room.masterParticipates ? room.masterPlayerId : null;
-    socket.emit("loadResult", { ok: true, code: room.code, slot: saveSlot, slots: slotInfo(room.code) });
-    broadcast(room);
-  });
-
-  socket.on("deleteGame", ({ slot } = {}) => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    const saveSlot = normalizeSlot(slot);
-    try {
-      const file = savePath(room.code, saveSlot);
-      if (fs.existsSync(file)) fs.unlinkSync(file);
-      if (saveSlot === 1 && fs.existsSync(legacySavePath(room.code))) fs.unlinkSync(legacySavePath(room.code));
-      socket.emit("deleteResult", { ok: true, slot: saveSlot, slots: slotInfo(room.code) });
-    } catch (err) {
-      console.error("[DELETE SAVE] Fehler:", err.message);
-      socket.emit("deleteResult", { ok: false, slot: saveSlot, message: "Speicherstand konnte nicht gelöscht werden." });
-    }
-  });
-
-  socket.on("newRound", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    room.round++;
-    room.currentPlayer = room.masterParticipates ? room.masterPlayerId : 1;
-    room.started = true;
-    room.released = false;
-    room.event = null;
-    room.lastEvent = null;
-    room.eventDeck = makeCards();
-    room.players.forEach(p => { p.last = null; p.rolled = false; p.eventCard = null; });
-    broadcast(room);
-  });
-
-  socket.on("reset", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room || socket.data.role !== "master") return;
-    room.round = 1;
-    room.currentPlayer = room.masterParticipates ? room.masterPlayerId : 1;
-    room.started = false;
-    room.released = false;
-    room.event = null;
-    room.lastEvent = null;
-    room.eventDeck = makeCards();
-    const masterPlayer = room.players.find(p => p.isMasterPlayer);
-    if (masterPlayer) masterPlayer.socketId = room.masterParticipates ? socket.id : null;
-    room.players.forEach(p => { p.last = null; p.total = 0; p.rolled = false; });
-    broadcast(room);
-  });
-
-  socket.on("disconnect", () => {
-    const room = rooms.get(socket.data.room);
-    if (!room) return;
-    room.members.delete(socket.id);
-    const p = room.players[socket.data.playerId];
-    if (p) p.socketId = null;
-    if (room.master === socket.id) {
-      room.master = null;
-      const masterPlayer = room.players.find(p => p.isMasterPlayer);
-      if (masterPlayer) masterPlayer.socketId = null;
-    }
-    if (room.members.size === 0) rooms.delete(room.code);
-    else broadcast(room);
+app.post("/api/master/login", (req, res) => {
+  if (!PASSWORD || String(req.body?.password || "") !== PASSWORD) {
+    return res.status(401).json({ error: "Passwort nicht korrekt." });
+  }
+  req.session.isMaster = true;
+  req.session.save(err => {
+    if (err) return res.status(500).json({ error: "Anmeldung konnte nicht gespeichert werden." });
+    res.json({ ok: true });
   });
 });
 
-server.listen(PORT, "0.0.0.0", () => console.log(`AGRARPOLY läuft auf Port ${PORT}`));
+app.post("/api/master/logout", (req, res) => {
+  req.session.destroy(() => res.json({ ok: true }));
+});
+
+app.get("/api/master/status", (req, res) => {
+  res.json({ loggedIn: !!req.session?.isMaster });
+});
+
+app.post("/api/rooms", requireMaster, (req, res) => {
+  const maxPlayers = Math.max(1, Math.min(20, parseInt(req.body?.maxPlayers, 10) || 20));
+  const code = makeCode();
+  const room = {
+    code,
+    maxPlayers,
+    settings: { masterPlays: true, answerTime: 20, pointsPerQuestion: 100 },
+    players: new Map(),
+    removedNames: new Set()
+  };
+  rooms.set(code, room);
+  res.json({
+    room: roomView(room),
+    inviteUrl: `${req.protocol}://${req.get("host")}/join/${code}`
+  });
+});
+
+app.get("/api/rooms/:code", (req, res) => {
+  const room = rooms.get(String(req.params.code || "").toUpperCase());
+  if (!room) return res.status(404).json({ error: "Lobby nicht gefunden." });
+  res.json({ room: roomView(room) });
+});
+
+app.get("/join/:code", (req, res) => {
+  const code = String(req.params.code || "").toUpperCase();
+  if (!rooms.has(code)) {
+    return res.status(404).sendFile(process.cwd() + "/public/not-found.html");
+  }
+  res.sendFile(process.cwd() + "/public/index.html");
+});
+
+io.on("connection", socket => {
+  const sess = socket.request.session;
+
+  socket.on("host:join", ({ code } = {}, callback = () => {}) => {
+    if (!sess?.isMaster) return callback({ error: "Master-Anmeldung erforderlich." });
+
+    const room = rooms.get(String(code || "").toUpperCase());
+    if (!room) return callback({ error: "Lobby nicht gefunden." });
+
+    socket.join(room.code);
+    socket.data.hostCode = room.code;
+    callback({ ok: true, room: roomView(room) });
+    io.to(room.code).emit("room:update", roomView(room));
+  });
+
+  socket.on("player:join", ({ code, name } = {}, callback = () => {}) => {
+    const roomCode = String(code || "").toUpperCase().trim();
+    const cleanName = String(name || "").trim().replace(/\s+/g, " ");
+    const room = rooms.get(roomCode);
+
+    if (!room) return callback({ error: "Spielcode oder Einladungslink ungültig." });
+    if (cleanName.length < 2 || cleanName.length > 20) {
+      return callback({ error: "Name muss 2 bis 20 Zeichen lang sein." });
+    }
+
+    const normalized = normalizeName(cleanName);
+    if (room.removedNames.has(normalized)) {
+      return callback({ error: "Du wurdest aus dieser Lobby entfernt und kannst nicht erneut beitreten." });
+    }
+
+    // Reconnect an existing disconnected player instead of creating a duplicate.
+    const existing = [...room.players.entries()].find(([, player]) =>
+      normalizeName(player.name) === normalized
+    );
+
+    if (existing) {
+      const [existingId, player] = existing;
+      if (player.connected) {
+        return callback({ error: "Name in dieser Lobby bereits vergeben." });
+      }
+
+      player.connected = true;
+      player.socketId = socket.id;
+      socket.data.roomCode = roomCode;
+      socket.data.playerId = existingId;
+      socket.join(roomCode);
+
+      callback({ ok: true, room: roomView(room), reconnected: true });
+      io.to(roomCode).emit("room:update", roomView(room));
+      return;
+    }
+
+    if (room.players.size >= room.maxPlayers) {
+      return callback({ error: "Lobby ist voll." });
+    }
+
+    const playerId = crypto.randomUUID();
+    room.players.set(playerId, {
+      name: cleanName,
+      connected: true,
+      socketId: socket.id
+    });
+
+    socket.data.roomCode = roomCode;
+    socket.data.playerId = playerId;
+    socket.join(roomCode);
+
+    callback({ ok: true, room: roomView(room), reconnected: false });
+    io.to(roomCode).emit("room:update", roomView(room));
+  });
+
+  socket.on("player:leave", ({ code } = {}, callback = () => {}) => {
+    const roomCode = String(code || socket.data.roomCode || "").toUpperCase();
+    const room = rooms.get(roomCode);
+    const playerId = socket.data.playerId;
+    const player = room?.players.get(playerId);
+    if (player && player.socketId === socket.id) {
+      room.players.delete(playerId);
+      socket.leave(roomCode);
+      socket.data.roomCode = null;
+      socket.data.playerId = null;
+      io.to(roomCode).emit("room:update", roomView(room));
+    }
+    callback?.({ ok: true });
+  });
+
+  socket.on("host:update-settings", ({ code, settings } = {}, callback = () => {}) => {
+    if (!sess?.isMaster) return callback({ error: "Master-Anmeldung erforderlich." });
+    const roomCode = String(code || socket.data.hostCode || "").toUpperCase();
+    const room = rooms.get(roomCode);
+    if (!room) return callback({ error: "Lobby nicht gefunden." });
+    const next = settings || {};
+    room.settings = {
+      masterPlays: next.masterPlays !== false,
+      answerTime: Math.max(1, Math.min(20, parseInt(next.answerTime, 10) || 20)),
+      pointsPerQuestion: Math.max(1, Math.min(1000, parseInt(next.pointsPerQuestion, 10) || 100))
+    };
+    callback({ ok: true, room: roomView(room) });
+    io.to(roomCode).emit("room:update", roomView(room));
+  });
+
+  socket.on("host:update-capacity", ({ code, maxPlayers } = {}, callback = () => {}) => {
+    if (!sess?.isMaster) return callback({ error: "Master-Anmeldung erforderlich." });
+    const roomCode = String(code || socket.data.hostCode || "").toUpperCase();
+    const room = rooms.get(roomCode);
+    if (!room) return callback({ error: "Lobby nicht gefunden." });
+    const nextMax = Math.max(1, Math.min(20, parseInt(maxPlayers, 10) || room.maxPlayers));
+    if (nextMax < room.players.size) return callback({ error: "Maximale Spielerzahl liegt unter der aktuellen Spielerzahl." });
+    room.maxPlayers = nextMax;
+    callback({ ok: true, room: roomView(room) });
+    io.to(roomCode).emit("room:update", roomView(room));
+  });
+
+  socket.on("host:reset-room", ({ code } = {}, callback = () => {}) => {
+    if (!sess?.isMaster) return callback({ error: "Master-Anmeldung erforderlich." });
+    const roomCode = String(code || socket.data.hostCode || "").toUpperCase();
+    const room = rooms.get(roomCode);
+    if (!room) return callback({ error: "Lobby nicht gefunden." });
+    for (const [playerId, player] of room.players.entries()) {
+      const playerSocket = player.socketId ? io.sockets.sockets.get(player.socketId) : null;
+      if (playerSocket) {
+        playerSocket.emit("player:removed", { message: "Der Spielraum wurde vom Master zurückgesetzt." });
+        playerSocket.leave(roomCode);
+      }
+    }
+    room.players.clear();
+    room.removedNames.clear();
+    callback({ ok: true, room: roomView(room) });
+    io.to(roomCode).emit("room:update", roomView(room));
+  });
+
+  socket.on("host:remove-player", ({ code, playerId } = {}, callback = () => {}) => {
+    if (!sess?.isMaster) return callback({ error: "Master-Anmeldung erforderlich." });
+
+    const roomCode = String(code || socket.data.hostCode || "").toUpperCase();
+    const room = rooms.get(roomCode);
+    if (!room) return callback({ error: "Lobby nicht gefunden." });
+
+    const player = room.players.get(String(playerId || ""));
+    if (!player) return callback({ error: "Spieler wurde nicht gefunden." });
+
+    room.removedNames.add(normalizeName(player.name));
+
+    const playerSocket = player.socketId ? io.sockets.sockets.get(player.socketId) : null;
+    if (playerSocket) {
+      playerSocket.emit("player:removed", { message: "Du wurdest vom Master aus der Lobby entfernt." });
+      playerSocket.leave(roomCode);
+      playerSocket.disconnect(true);
+    }
+
+    room.players.delete(String(playerId));
+    callback({ ok: true, room: roomView(room) });
+    io.to(roomCode).emit("room:update", roomView(room));
+  });
+
+  socket.on("disconnect", () => {
+    const room = rooms.get(socket.data.roomCode);
+    const player = room?.players.get(socket.data.playerId);
+    if (player && player.socketId === socket.id) {
+      player.connected = false;
+      player.socketId = null;
+      io.to(room.code).emit("room:update", roomView(room));
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`Nordic Quiz Arena läuft auf Port ${PORT}`);
+});

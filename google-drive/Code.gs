@@ -1,0 +1,68 @@
+const FILE_NAME = "NordicQuizArena_Fragenbibliothek.json";
+const FILE_ID_PROPERTY = "NQA_QUESTIONS_FILE_ID";
+const TOKEN_PROPERTY = "SYNC_TOKEN";
+
+function doGet() {
+  return jsonResponse({ success: true, service: "Nordic Quiz Arena", status: "online" });
+}
+
+function doPost(e) {
+  try {
+    const request = JSON.parse(e && e.postData ? e.postData.contents : "{}");
+    const savedToken = PropertiesService.getScriptProperties().getProperty(TOKEN_PROPERTY);
+    if (!savedToken || request.token !== savedToken) {
+      return jsonResponse({ success: false, error: "Zugriff verweigert" });
+    }
+    if (request.action === "save") return saveQuestions(request.data);
+    if (request.action === "load") return loadQuestions();
+    return jsonResponse({ success: false, error: "Unbekannte Aktion" });
+  } catch (error) {
+    return jsonResponse({ success: false, error: String(error.message || error) });
+  }
+}
+
+function saveQuestions(data) {
+  if (data === undefined || data === null) {
+    return jsonResponse({ success: false, error: "Keine Fragendaten erhalten" });
+  }
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const properties = PropertiesService.getScriptProperties();
+    const fileId = properties.getProperty(FILE_ID_PROPERTY);
+    const blob = Utilities.newBlob(JSON.stringify(data, null, 2), "application/json", FILE_NAME);
+    let file;
+    if (fileId) {
+      file = Drive.Files.update({ mimeType: "application/json" }, fileId, blob, { fields: "id,name" });
+    } else {
+      file = Drive.Files.create({
+        name: FILE_NAME,
+        mimeType: "application/json",
+        appProperties: { application: "NordicQuizArena" }
+      }, blob, { fields: "id,name" });
+      properties.setProperty(FILE_ID_PROPERTY, file.id);
+    }
+    return jsonResponse({ success: true, message: "Fragenbibliothek gespeichert", fileName: file.name });
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+function loadQuestions() {
+  const fileId = PropertiesService.getScriptProperties().getProperty(FILE_ID_PROPERTY);
+  if (!fileId) return jsonResponse({ success: true, data: null, message: "Noch keine Fragenbibliothek vorhanden" });
+  const response = UrlFetchApp.fetch(
+    "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) + "?alt=media",
+    {
+      method: "get",
+      headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true
+    }
+  );
+  if (response.getResponseCode() !== 200) throw new Error("Google Drive Fehler: " + response.getResponseCode());
+  return jsonResponse({ success: true, data: JSON.parse(response.getContentText("UTF-8")) });
+}
+
+function jsonResponse(data) {
+  return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
+}
